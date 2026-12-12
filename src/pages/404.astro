@@ -1,0 +1,19 @@
+---
+import Layout from "../layouts/Layout.astro";
+import Backdrop from "../components/Backdrop.astro";
+---
+
+<Layout title="Not found">
+	<Backdrop />
+
+	<main class="content flex h-dvh flex-col items-center justify-center gap-4 px-6 text-center">
+		<h1 class="chrome text-[clamp(4rem,18vw,9rem)] leading-none">404</h1>
+		<p class="osd px-3 py-1.5 text-sm text-cyan sm:text-base">This page isn't here.</p>
+		<a
+			href="/"
+			class="neon mt-2 inline-block rotate-0! px-4 py-1 text-4xl transition hover:scale-105 focus-visible:outline-2 focus-visible:outline-neon-pink"
+		>
+			Head home
+		</a>
+	</main>
+</Layout>

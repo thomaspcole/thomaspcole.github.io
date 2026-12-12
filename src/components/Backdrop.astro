@@ -1,0 +1,304 @@
+---
+// Outrun backdrop: a striped sun setting behind a scrolling wireframe valley.
+// Everything is drawn into one canvas; CSS adds scanlines and a vignette on top.
+---
+
+<div class="backdrop" aria-hidden="true">
+	<canvas id="scene"></canvas>
+	<div class="scanlines"></div>
+	<div class="vignette"></div>
+</div>
+
+<script>
+	const canvas = document.getElementById("scene") as HTMLCanvasElement;
+	const ctx = canvas.getContext("2d")!;
+	const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+
+	// Palette
+	const SKY_TOP = "#0b1a5c";
+	const SKY_MID = "#080b2e";
+	const HORIZON = "#06020f";
+	const SUN = ["#ff3df2", "#ff1fb4"];
+	const SUN_SLAT = "rgba(70, 0, 90, 0.55)";
+	const LINE: RGB = [45, 240, 255];
+	const LINE_FAR: RGB = [255, 50, 220];
+	const FLOOR_NEAR: RGB = [16, 14, 58];
+	const FLOOR_FAR: RGB = [60, 10, 70];
+	const FACE_DARK: RGB = [12, 18, 66];
+	const FACE_LIT: RGB = [120, 30, 150];
+
+	type RGB = [number, number, number];
+	const mix = (a: RGB, b: RGB, t: number): RGB => [
+		a[0] + (b[0] - a[0]) * t,
+		a[1] + (b[1] - a[1]) * t,
+		a[2] + (b[2] - a[2]) * t,
+	];
+	const rgb = (c: RGB, a = 1) => `rgba(${c[0] | 0},${c[1] | 0},${c[2] | 0},${a})`;
+
+	// Deterministic per-vertex noise so the terrain is stable as it scrolls.
+	const hash = (x: number, y: number) => {
+		const s = Math.sin(x * 127.1 + y * 311.7) * 43758.5453;
+		return s - Math.floor(s);
+	};
+
+	// World: x is lateral, z is depth (away from camera), y is up. One grid cell = 1 unit.
+	const COLS = 30; // columns each side of centre
+	const ROWS = 34; // depth of the visible field
+	const CAM_H = 1.4;
+	const SPEED = 0.9; // cells per second
+	const FADE_ROWS = 10; // how far (in cells) new terrain takes to fade in
+
+	let W = 0, H = 0, dpr = 1, horizonY = 0, focal = 0, road = 5;
+	let sunX = 0, sunY = 0, sunR = 0;
+	let sunSprite: HTMLCanvasElement;
+
+	// Stars in the upper sky: dense and bright at the top, thinning out and dimming toward the
+	// pink glow, so the sky reads as dusk turning to night. Seeded, so they don't move on resize.
+	type Star = { x: number; y: number; size: number; alpha: number; speed: number; phase: number };
+	let stars: Star[] = [];
+	function buildStars() {
+		const band = horizonY * 0.6; // stars only in the top 60% of the sky
+		const count = Math.round(Math.min(90, Math.max(24, (W * band) / 9000)));
+		stars = [];
+		for (let i = 0; i < count; i++) {
+			const depth = Math.pow(hash(i, 2), 1.35); // bias toward the top of the sky
+			stars.push({
+				x: hash(i, 1) * W,
+				y: depth * band,
+				size: 1 + Math.pow(hash(i, 3), 3) * 1.4,
+				alpha: Math.pow(1 - depth, 1.1) * (0.55 + 0.45 * hash(i, 4)),
+				speed: 0.4 + hash(i, 5) * 1.1,
+				phase: hash(i, 6) * Math.PI * 2,
+			});
+		}
+	}
+
+	function height(i: number, row: number) {
+		const d = Math.abs(i) - road;
+		if (d <= 0) return 0;
+		const ridge = 0.55 + 0.45 * Math.sin(row * 0.31 + i * 0.7) * Math.cos(row * 0.13 - i * 0.2);
+		return Math.pow(Math.min(d, 9), 1.15) * 0.62 * ridge * (0.65 + 0.35 * hash(i, row));
+	}
+
+	function resize() {
+		dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+		W = window.innerWidth;
+		H = window.innerHeight;
+		canvas.width = Math.round(W * dpr);
+		canvas.height = Math.round(H * dpr);
+		const portrait = H > W;
+		horizonY = H * (portrait ? 0.68 : 0.64);
+		focal = Math.max(W, H) * 0.62;
+		road = W < 700 ? 3 : 5;
+		// On tall screens the sun is wider relative to the screen, so the centred text still sits on it.
+		sunR = portrait ? Math.min(W * 0.42, H * 0.22) : Math.min(W * 0.17, H * 0.3, 300);
+		sunX = W / 2;
+		sunY = horizonY - sunR * 0.72;
+		buildSun();
+		buildStars();
+	}
+
+	// Pre-render the slatted sun once per resize; each frame just blits it in slices.
+	function buildSun() {
+		const size = Math.ceil(sunR * 2 * dpr);
+		sunSprite = document.createElement("canvas");
+		sunSprite.width = sunSprite.height = size;
+		const s = sunSprite.getContext("2d")!;
+		s.scale(dpr, dpr);
+		s.beginPath();
+		s.arc(sunR, sunR, sunR, 0, Math.PI * 2);
+		s.clip();
+		const g = s.createLinearGradient(0, 0, 0, sunR * 2);
+		g.addColorStop(0, SUN[0]);
+		g.addColorStop(1, SUN[1]);
+		s.fillStyle = g;
+		s.fillRect(0, 0, sunR * 2, sunR * 2);
+		s.fillStyle = SUN_SLAT;
+		const gap = Math.max(4, sunR / 24);
+		for (let y = gap / 2; y < sunR * 2; y += gap) s.fillRect(0, y, sunR * 2, Math.max(1.5, gap * 0.28));
+	}
+
+	function drawSky(t: number) {
+		const g = ctx.createLinearGradient(0, 0, 0, horizonY);
+		g.addColorStop(0, SKY_TOP);
+		g.addColorStop(0.55, SKY_MID);
+		g.addColorStop(1, HORIZON);
+		ctx.fillStyle = g;
+		ctx.fillRect(0, 0, W, H);
+
+		ctx.fillStyle = "#fff";
+		for (const s of stars) {
+			const a = s.alpha * (0.7 + 0.3 * Math.sin(t * s.speed + s.phase));
+			if (s.size > 1.8) {
+				// The biggest few get a faint halo.
+				ctx.globalAlpha = a * 0.25;
+				ctx.beginPath();
+				ctx.arc(s.x + s.size / 2, s.y + s.size / 2, s.size * 2, 0, Math.PI * 2);
+				ctx.fill();
+			}
+			ctx.globalAlpha = a;
+			ctx.fillRect(s.x, s.y, s.size, s.size);
+		}
+		ctx.globalAlpha = 1;
+
+		const glow = ctx.createRadialGradient(sunX, sunY, sunR * 0.6, sunX, sunY, sunR * 2.4);
+		glow.addColorStop(0, "rgba(255, 40, 200, 0.28)");
+		glow.addColorStop(1, "rgba(255, 40, 200, 0)");
+		ctx.fillStyle = glow;
+		ctx.fillRect(0, 0, W, horizonY);
+	}
+
+	function drawSun(t: number) {
+		const x = sunX - sunR, y = sunY - sunR, d = sunR * 2, k = d * dpr;
+		// A band near the top is shifted sideways, like a tracking error. It jumps now and then.
+		const bandTop = 0.17, bandBottom = 0.29;
+		const burst = Math.sin(t * 0.7) > 0.97 ? (hash(Math.floor(t * 20), 1) - 0.5) * 0.25 : 0;
+		const shift = sunR * (-0.08 + burst);
+		const slice = (from: number, to: number, dx: number) =>
+			ctx.drawImage(sunSprite, 0, from * k, k, (to - from) * k, x + dx, y + from * d, d, (to - from) * d);
+		slice(0, bandTop, 0);
+		slice(bandTop, bandBottom, shift);
+		slice(bandBottom, 1, 0);
+	}
+
+	type P = [number, number];
+	const project = (x: number, y: number, z: number): P => [W / 2 + (x * focal) / z, horizonY + ((CAM_H - y) * focal) / z];
+
+	function drawTerrain(t: number) {
+		const travel = t * SPEED;
+		const offset = travel % 1;
+		const base = Math.floor(travel);
+
+		// Project every vertex once. Row r sits at depth r + 1 - offset from the camera, which is
+		// world row base + r + 1: a fixed spot on the ground, so the terrain never jumps as rows recycle.
+		const pts: P[][] = [];
+		const hs: number[][] = [];
+		for (let r = 0; r <= ROWS; r++) {
+			const z = r + 1 - offset;
+			const rowId = base + r;
+			const pr: P[] = [], hr: number[] = [];
+			for (let i = -COLS; i <= COLS; i++) {
+				const h = height(i, rowId);
+				hr.push(h);
+				pr.push(project(i, h, z));
+			}
+			pts.push(pr);
+			hs.push(hr);
+		}
+
+		// Floor glow under the sun, drawn first so the floor's translucent fill picks it up.
+		const fg = ctx.createRadialGradient(sunX, horizonY, 0, sunX, horizonY, Math.max(W, H) * 0.45);
+		fg.addColorStop(0, "rgba(255, 40, 220, 0.55)");
+		fg.addColorStop(1, "rgba(255, 40, 220, 0)");
+		ctx.fillStyle = fg;
+		ctx.fillRect(0, horizonY - 2, W, H - horizonY + 2);
+
+		ctx.lineJoin = "round";
+		// Paint far rows first so nearer terrain covers them.
+		for (let r = ROWS - 1; r >= 0; r--) {
+			const z = r + 1 - offset;
+			const fog = Math.min(1, Math.pow(z / ROWS, 1.6));
+			// Rows appear at the far end and ease in over FADE_ROWS cells, faces and lines together.
+			const u = Math.min(1, (ROWS - z) / FADE_ROWS);
+			const fade = u * u * (3 - 2 * u);
+			if (fade <= 0) continue;
+			ctx.globalAlpha = fade;
+			const a = pts[r + 1], b = pts[r]; // a = far edge, b = near edge
+			const ha = hs[r + 1], hb = hs[r];
+
+			const floor = new Path2D();
+			const lines = new Path2D();
+			const faces: [Path2D, string][] = [];
+
+			for (let c = 0; c < COLS * 2; c++) {
+				const p0 = a[c], p1 = a[c + 1], p2 = b[c + 1], p3 = b[c];
+				const flat = ha[c] + ha[c + 1] + hb[c] + hb[c + 1] === 0;
+				if (flat) {
+					floor.moveTo(p0[0], p0[1]);
+					floor.lineTo(p1[0], p1[1]);
+					floor.lineTo(p2[0], p2[1]);
+					floor.lineTo(p3[0], p3[1]);
+					floor.closePath();
+				} else {
+					// Two facets per cell, shaded by how much they face the sun.
+					const i = c - COLS;
+					for (const tri of [
+						[[i, ha[c], 1], [i + 1, ha[c + 1], 1], [i + 1, hb[c + 1], 0], [p0, p1, p2]],
+						[[i, ha[c], 1], [i + 1, hb[c + 1], 0], [i, hb[c], 0], [p0, p2, p3]],
+					] as const) {
+						const [A, B, C, scr] = tri;
+						const ux = B[0] - A[0], uy = B[1] - A[1], uz = B[2] - A[2];
+						const vx = C[0] - A[0], vy = C[1] - A[1], vz = C[2] - A[2];
+						let nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+						const len = Math.hypot(nx, ny, nz) || 1;
+						if (ny < 0) { nx = -nx; ny = -ny; nz = -nz; }
+						// Light comes from the sun: ahead, a little up, from the valley centre.
+						const lx = -Math.sign(i + 0.5) * 0.6, ly = 0.45, lz = 0.66;
+						const lit = Math.max(0, (nx * lx + ny * ly + nz * lz) / len);
+						const col = mix(mix(FACE_DARK, FACE_LIT, Math.pow(lit, 2.2)), FLOOR_FAR, fog * 0.7);
+						const f = new Path2D();
+						f.moveTo(scr[0][0], scr[0][1]);
+						f.lineTo(scr[1][0], scr[1][1]);
+						f.lineTo(scr[2][0], scr[2][1]);
+						f.closePath();
+						faces.push([f, rgb(col)]);
+					}
+					lines.moveTo(p0[0], p0[1]);
+					lines.lineTo(p2[0], p2[1]);
+				}
+				lines.moveTo(p3[0], p3[1]);
+				lines.lineTo(p0[0], p0[1]);
+				lines.lineTo(p1[0], p1[1]);
+			}
+			lines.moveTo(b[0][0], b[0][1]);
+			for (let c = 1; c <= COLS * 2; c++) lines.lineTo(b[c][0], b[c][1]);
+
+			ctx.fillStyle = rgb(mix(FLOOR_NEAR, FLOOR_FAR, fog), 0.82);
+			ctx.fill(floor);
+			for (const [f, col] of faces) {
+				ctx.fillStyle = col;
+				ctx.fill(f);
+			}
+
+			const width = Math.max(0.6, 1.8 * (1 - fog));
+			const alpha = 1 - fog * 0.55;
+			// Chromatic split: a magenta ghost to the left, then the cyan line on top.
+			ctx.lineWidth = width;
+			ctx.save();
+			ctx.translate(-1.5, 0);
+			ctx.strokeStyle = rgb(LINE_FAR, alpha * 0.45);
+			ctx.stroke(lines);
+			ctx.restore();
+			ctx.strokeStyle = rgb(mix(LINE, LINE_FAR, Math.pow(fog, 1.4)), alpha);
+			ctx.stroke(lines);
+			ctx.globalAlpha = 1;
+		}
+	}
+
+	function frame(ms: number) {
+		const t = ms / 1000;
+		ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+		drawSky(t);
+		drawSun(t);
+		drawTerrain(t);
+	}
+
+	let raf = 0;
+	function loop(ms: number) {
+		frame(ms);
+		raf = requestAnimationFrame(loop);
+	}
+	function start() {
+		cancelAnimationFrame(raf);
+		if (reduceMotion.matches) frame(0);
+		else raf = requestAnimationFrame(loop);
+	}
+
+	resize();
+	start();
+	window.addEventListener("resize", () => {
+		resize();
+		if (reduceMotion.matches) frame(0);
+	});
+	reduceMotion.addEventListener("change", start);
+</script>
